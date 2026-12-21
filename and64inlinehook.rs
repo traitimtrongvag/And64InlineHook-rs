@@ -118,6 +118,11 @@ impl Context {
     }
 
     #[inline]
+    fn page_overlaps_fixing_range(&self, page_base: i64) -> bool {
+        page_base < self.endp && page_base + PAGE_SIZE as i64 > self.basep
+    }
+
+    #[inline]
     fn get_ref_ins_index(&self, absolute_addr: i64) -> isize {
         ((absolute_addr - self.basep) / 4) as isize
     }
@@ -489,7 +494,7 @@ unsafe fn fix_pcreladdr(
 
             log_info!("ins = 0x{:08X}, pc = {:p}, abs_addr = {:p}", ins, *inp, absolute_addr as *const u8);
 
-            if ctx.is_in_fixing_range(absolute_addr) {
+            if ctx.page_overlaps_fixing_range(absolute_addr) {
                 log_error!("ADRP pointing to hook region not fully supported!");
                 ctx.failed = true;
                 return true;
@@ -702,11 +707,11 @@ mod tests {
     }
 
     #[repr(align(4096))]
-    struct AlignedInsns([u32; 8]);
+    struct AlignedInsns([u32; 1040]);
 
     #[test]
     fn test_adrp_into_hook_region_aborts_relocation() {
-        let mut input = AlignedInsns([0; 8]);
+        let mut input = AlignedInsns([0; 1040]);
         input.0[0] = 0x90000000; // ADRP X0, page(input) — inside the hook range
         input.0[1] = A64_NOP;
         let mut output = [0u32; 32];
@@ -718,6 +723,40 @@ mod tests {
                 output.iter().all(|&w| w == 0),
                 "aborted relocation must not emit fallback instructions"
             );
+        }
+    }
+
+    #[test]
+    fn test_adrp_page_overlapping_hook_region_with_base_outside_aborts_relocation() {
+        let mut input = AlignedInsns([0; 1040]);
+        // Place the hook range at byte offset 1020 in its page, so the ADRP
+        // page base (page(input)) is below the hook range but the page overlaps it.
+        input.0[255] = 0x90000000; // ADRP X0, page(input)
+        input.0[256] = A64_NOP;
+        let mut output = [0u32; 32];
+
+        unsafe {
+            let ok = fix_instructions(input.0.as_ptr().add(255), 2, output.as_mut_ptr());
+            assert!(!ok, "relocation must abort when the ADRP page overlaps the hook region");
+            assert!(
+                output.iter().all(|&w| w == 0),
+                "aborted relocation must not emit fallback instructions"
+            );
+        }
+    }
+
+    #[test]
+    fn test_adrp_targeting_other_page_still_relocates() {
+        let mut input = AlignedInsns([0; 1040]);
+        // ADRP X0, page(input) + 0x1000: a different page from the hook range.
+        input.0[0] = 0x90000000 | (1 << 29);
+        input.0[1] = A64_NOP;
+        let mut output = [0u32; 32];
+
+        unsafe {
+            let ok = fix_instructions(input.0.as_ptr(), 2, output.as_mut_ptr());
+            assert!(ok, "relocation must succeed when ADRP targets another page");
+            assert!(output.iter().any(|&w| w != 0), "relocated instructions must be emitted");
         }
     }
 
