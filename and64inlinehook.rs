@@ -93,6 +93,7 @@ struct Context {
     basep: i64,
     endp: i64,
     dat: [InsnsInfo; A64_MAX_INSTRUCTIONS],
+    failed: bool,
 }
 
 impl Context {
@@ -107,12 +108,18 @@ impl Context {
                 InsnsInfo::new(),
                 InsnsInfo::new(),
             ],
+            failed: false,
         }
     }
 
     #[inline]
     fn is_in_fixing_range(&self, absolute_addr: i64) -> bool {
         absolute_addr >= self.basep && absolute_addr < self.endp
+    }
+
+    #[inline]
+    fn page_overlaps_fixing_range(&self, page_base: i64) -> bool {
+        page_base < self.endp && page_base + PAGE_SIZE as i64 > self.basep
     }
 
     #[inline]
@@ -487,30 +494,22 @@ unsafe fn fix_pcreladdr(
 
             log_info!("ins = 0x{:08X}, pc = {:p}, abs_addr = {:p}", ins, *inp, absolute_addr as *const u8);
 
-			if ctx.is_in_fixing_range(absolute_addr) {
-			    log_error!("ADRP pointing to hook region not fully supported!");
-			    // Fallback: load absolute address
-			    if (outp.add(2) as u64 & 7) != 0 {
-			        **outp = A64_NOP;
-			        *outp = outp.add(1);
-			        ctx.reset_current_ins(current_idx, *outp);
-			    }
-			    **outp = 0x58000000 | (((8 >> 2) << LSB) & !MASK) | (ins & RMASK);
-			    ptr::write(outp.add(1), 0x14000003);
-			    ptr::copy_nonoverlapping(&absolute_addr as *const i64 as *const u32, outp.add(2), 2);
-			    *outp = outp.add(4);
-			} else {
-                if (outp.add(2) as u64 & 7) != 0 {
-                    **outp = A64_NOP;
-                    *outp = outp.add(1);
-                    ctx.reset_current_ins(current_idx, *outp);
-                }
-
-                **outp = 0x58000000 | (((8 >> 2) << LSB) & !MASK) | (ins & RMASK);
-                ptr::write(outp.add(1), 0x14000003);
-                ptr::copy_nonoverlapping(&absolute_addr as *const i64 as *const u32, outp.add(2), 2);
-                *outp = outp.add(4);
+            if ctx.page_overlaps_fixing_range(absolute_addr) {
+                log_error!("ADRP pointing to hook region not fully supported!");
+                ctx.failed = true;
+                return true;
             }
+
+            if (outp.add(2) as u64 & 7) != 0 {
+                **outp = A64_NOP;
+                *outp = outp.add(1);
+                ctx.reset_current_ins(current_idx, *outp);
+            }
+
+            **outp = 0x58000000 | (((8 >> 2) << LSB) & !MASK) | (ins & RMASK);
+            ptr::write(outp.add(1), 0x14000003);
+            ptr::copy_nonoverlapping(&absolute_addr as *const i64 as *const u32, outp.add(2), 2);
+            *outp = outp.add(4);
 
             *inp = inp.add(1);
             ctx.process_fix_map(current_idx);
@@ -520,7 +519,7 @@ unsafe fn fix_pcreladdr(
     }
 }
 
-unsafe fn fix_instructions(mut inp: *const u32, count: i32, mut outp: *mut u32) {
+unsafe fn fix_instructions(mut inp: *const u32, count: i32, mut outp: *mut u32) -> bool {
     let outp_base = outp;
     let mut ctx = Context::new(inp, count);
     let mut remaining = count;
@@ -539,6 +538,9 @@ unsafe fn fix_instructions(mut inp: *const u32, count: i32, mut outp: *mut u32) 
             continue;
         }
         if fix_pcreladdr(&mut inp, &mut outp, &mut ctx) {
+            if ctx.failed {
+                return false;
+            }
             remaining -= 1;
             continue;
         }
@@ -571,6 +573,7 @@ unsafe fn fix_instructions(mut inp: *const u32, count: i32, mut outp: *mut u32) 
 
     let total = outp as usize - outp_base as usize;
     flush_cache(outp_base, total);
+    true
 }
 
 fn fast_allocate_trampoline() -> Option<*mut u32> {
@@ -614,7 +617,10 @@ pub unsafe fn a64_hook_function_v(
                 log_error!("rwx size is too small to hold {} bytes backup instructions!", count * 10);
                 return None;
             }
-            fix_instructions(original, count as i32, trampoline);
+            if !fix_instructions(original, count as i32, trampoline) {
+                log_error!("failed to relocate instructions at {:p}!", original);
+                return None;
+            }
         }
 
         if make_rwx(original, 5 * 4) == 0 {
@@ -639,7 +645,10 @@ pub unsafe fn a64_hook_function_v(
                 log_error!("rwx size is too small to hold {} bytes backup instructions!", 10);
                 return None;
             }
-            fix_instructions(original, 1, trampoline);
+            if !fix_instructions(original, 1, trampoline) {
+                log_error!("failed to relocate instructions at {:p}!", original);
+                return None;
+            }
         }
 
         if make_rwx(original, 4) == 0 {
@@ -695,6 +704,60 @@ mod tests {
         let dummy: [u32; 5] = [0; 5];
         let ctx = Context::new(dummy.as_ptr(), 5);
         assert_eq!(ctx.basep, dummy.as_ptr() as i64);
+    }
+
+    #[repr(align(4096))]
+    struct AlignedInsns([u32; 1040]);
+
+    #[test]
+    fn test_adrp_into_hook_region_aborts_relocation() {
+        let mut input = AlignedInsns([0; 1040]);
+        input.0[0] = 0x90000000; // ADRP X0, page(input) — inside the hook range
+        input.0[1] = A64_NOP;
+        let mut output = [0u32; 32];
+
+        unsafe {
+            let ok = fix_instructions(input.0.as_ptr(), 2, output.as_mut_ptr());
+            assert!(!ok, "relocation must abort when ADRP targets the hook region");
+            assert!(
+                output.iter().all(|&w| w == 0),
+                "aborted relocation must not emit fallback instructions"
+            );
+        }
+    }
+
+    #[test]
+    fn test_adrp_page_overlapping_hook_region_with_base_outside_aborts_relocation() {
+        let mut input = AlignedInsns([0; 1040]);
+        // Place the hook range at byte offset 1020 in its page, so the ADRP
+        // page base (page(input)) is below the hook range but the page overlaps it.
+        input.0[255] = 0x90000000; // ADRP X0, page(input)
+        input.0[256] = A64_NOP;
+        let mut output = [0u32; 32];
+
+        unsafe {
+            let ok = fix_instructions(input.0.as_ptr().add(255), 2, output.as_mut_ptr());
+            assert!(!ok, "relocation must abort when the ADRP page overlaps the hook region");
+            assert!(
+                output.iter().all(|&w| w == 0),
+                "aborted relocation must not emit fallback instructions"
+            );
+        }
+    }
+
+    #[test]
+    fn test_adrp_targeting_other_page_still_relocates() {
+        let mut input = AlignedInsns([0; 1040]);
+        // ADRP X0, page(input) + 0x1000: a different page from the hook range.
+        input.0[0] = 0x90000000 | (1 << 29);
+        input.0[1] = A64_NOP;
+        let mut output = [0u32; 32];
+
+        unsafe {
+            let ok = fix_instructions(input.0.as_ptr(), 2, output.as_mut_ptr());
+            assert!(ok, "relocation must succeed when ADRP targets another page");
+            assert!(output.iter().any(|&w| w != 0), "relocated instructions must be emitted");
+        }
     }
 
     #[test]
