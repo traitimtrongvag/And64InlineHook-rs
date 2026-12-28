@@ -1,11 +1,11 @@
 /*
- *  @date   : 2026/12/21
+ *  @date   : 2026/12/28
  *  https://github.com/traitimtrongvag/And64InlineHook-rs
  *  Rust port
  */
 
 use std::ptr;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::Ordering;
 
 const A64_MAX_INSTRUCTIONS: usize = 5;
 const A64_MAX_REFERENCES: usize = A64_MAX_INSTRUCTIONS * 2;
@@ -45,11 +45,70 @@ struct InsnsPool {
     data: [[u32; A64_MAX_INSTRUCTIONS * 10]; A64_MAX_BACKUPS],
 }
 
-static mut INSNS_POOL: InsnsPool = InsnsPool {
-    data: [[0; A64_MAX_INSTRUCTIONS * 10]; A64_MAX_BACKUPS],
-};
+struct TrampolinePool {
+    storage: std::cell::UnsafeCell<InsnsPool>,
+    next_slot: std::sync::atomic::AtomicUsize,
+    initialized: std::sync::OnceLock<bool>,
+}
 
-static POOL_INDEX: AtomicI32 = AtomicI32::new(-1);
+// SAFETY: `initialize` serializes the protection change before allocation;
+// `next_slot` reserves each in-bounds slot once. Storage is accessed only by
+// raw pointers, and allocations return disjoint pointers into static storage.
+unsafe impl Sync for TrampolinePool {}
+
+impl TrampolinePool {
+    const fn new() -> Self {
+        Self {
+            storage: std::cell::UnsafeCell::new(InsnsPool {
+                data: [[0; A64_MAX_INSTRUCTIONS * 10]; A64_MAX_BACKUPS],
+            }),
+            next_slot: std::sync::atomic::AtomicUsize::new(0),
+            initialized: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn initialize(&self) -> bool {
+        *self.initialized.get_or_init(|| {
+            let result = unsafe {
+                make_rwx(
+                    self.storage.get().cast::<u32>(),
+                    std::mem::size_of::<InsnsPool>(),
+                )
+            };
+            if result == 0 {
+                log_info!("insns pool initialized.");
+                true
+            } else {
+                log_error!("failed to initialize insns pool: mprotect failed.");
+                false
+            }
+        })
+    }
+
+    fn allocate(&self) -> Option<*mut u32> {
+        if !self.initialize() {
+            return None;
+        }
+
+        // The atomic RMW gives each caller a unique slot; initialization
+        // ordering is provided by `OnceLock`, not this counter.
+        let index = self
+            .next_slot
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+                (next < A64_MAX_BACKUPS).then_some(next + 1)
+            })
+            .ok()?;
+
+        let data = unsafe { ptr::addr_of_mut!((*self.storage.get()).data) };
+        Some(unsafe {
+            data.cast::<[u32; A64_MAX_INSTRUCTIONS * 10]>()
+                .add(index)
+                .cast::<u32>()
+        })
+    }
+}
+
+static INSNS_POOL: TrampolinePool = TrampolinePool::new();
 
 #[derive(Debug, Clone, Copy)]
 struct FixInfo {
@@ -577,22 +636,7 @@ unsafe fn fix_instructions(mut inp: *const u32, count: i32, mut outp: *mut u32) 
 }
 
 fn fast_allocate_trampoline() -> Option<*mut u32> {
-    loop {
-        let idx = POOL_INDEX.load(Ordering::Acquire);
-        if idx >= A64_MAX_BACKUPS as i32 - 1 {
-            return None;
-        }
-        if POOL_INDEX.compare_exchange(
-            idx,
-            idx + 1,
-            Ordering::Release,
-            Ordering::Acquire
-        ).is_ok() {
-            unsafe {
-                return Some(INSNS_POOL.data[(idx + 1) as usize].as_mut_ptr());
-            }
-        }
-    }
+    INSNS_POOL.allocate()
 }
 
 /// Hook a function with custom RWX memory region
@@ -669,7 +713,17 @@ pub unsafe fn a64_hook_function_v(
     }
 }
 
-/// Hook a function and optionally return the trampoline
+/// Hook a function and optionally return the trampoline.
+///
+/// The trampoline pool is initialized on first use; calling `init_hook_pool`
+/// beforehand is optional.
+///
+/// # Safety
+/// `symbol` must point to a valid AArch64 function that may be patched, and
+/// `replace` must point to executable code that remains valid while the hook is
+/// installed. The caller must prevent concurrent modifications of `symbol`.
+/// The returned trampoline is owned by the pool, must not be freed, and remains
+/// valid while this library is loaded.
 pub unsafe fn a64_hook_function(
     symbol: *mut u32,
     replace: *const u32,
@@ -686,13 +740,11 @@ pub unsafe fn a64_hook_function(
     a64_hook_function_v(symbol, replace, trampoline, A64_MAX_INSTRUCTIONS * 10)
 }
 
-/// Initialize the instruction pool
+/// Initialize the instruction pool.
+///
+/// If the protection change fails, the failure is cached and allocations fail.
 pub unsafe fn init_hook_pool() {
-    make_rwx(
-        INSNS_POOL.data.as_mut_ptr() as *mut u32,
-        std::mem::size_of::<InsnsPool>(),
-    );
-    log_info!("insns pool initialized.");
+    INSNS_POOL.initialize();
 }
 
 #[cfg(test)]
@@ -762,16 +814,34 @@ mod tests {
 
     #[test]
     fn test_pool_allocation() {
-        unsafe {
-            init_hook_pool();
-            POOL_INDEX.store(-1, Ordering::Release);
-            let trampoline1 = fast_allocate_trampoline();
-            assert!(trampoline1.is_some());
-            
-            let trampoline2 = fast_allocate_trampoline();
-            assert!(trampoline2.is_some());
-            assert_ne!(trampoline1.unwrap(), trampoline2.unwrap());
-        }
+        let pool = TrampolinePool::new();
+        // Avoid changing the test thread's stack permissions; test allocation only.
+        assert!(pool.initialized.set(true).is_ok());
+
+        let allocations = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..16)
+                .map(|_| {
+                    scope.spawn(|| {
+                        (0..(A64_MAX_BACKUPS / 16))
+                            .map(|_| pool.allocate().map(|ptr| ptr as usize))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .flat_map(|worker| worker.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+
+        assert_eq!(allocations.len(), A64_MAX_BACKUPS);
+        assert!(allocations.iter().all(Option::is_some));
+        assert_eq!(pool.initialized.get(), Some(&true));
+
+        let mut addresses: Vec<_> = allocations.into_iter().map(Option::unwrap).collect();
+        addresses.sort_unstable();
+        assert!(addresses.windows(2).all(|pair| pair[0] != pair[1]));
+        assert!(pool.allocate().is_none());
     }
 
     #[test]
